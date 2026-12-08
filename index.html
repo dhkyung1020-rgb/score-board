@@ -642,7 +642,7 @@ function maxFor(area){
 }
 function ruleText(area){
   const mx = areaType(area) !== 'deduct' ? maxFor(area) : null;
-  const miss = ` · 미제출 ${fmt(missingScore(area))}점` + (mx !== null ? ` · 만점 ${fmt(mx)}점` : '');
+  const miss = ` · 미제출 ${fmt(missingScore(area))}점` + ((area.group || '').trim() ? ` (묶음 일부만 미제출이면 최하 ${fmt(numOr(area.lowest, 0))}점)` : '') + (mx !== null ? ` · 만점 ${fmt(mx)}점` : '');
   const type = areaType(area);
   if (type === 'items'){
     const n = (area.items || []).length, rules = validRules(area);
@@ -661,11 +661,35 @@ function rawOf(s, a, withPending){
   const k = s.key + '|' + a.id;
   return withPending && pending.has(k) ? pending.get(k) : (raws.get(k) ?? '');
 }
+/* ---- 묶음 안의 미제출 ----
+   묶음의 세부영역이 '모두' 미제출일 때만 소계에 차하점(최하점 합 − 미제출 차감)을 줌.
+   일부만 미제출이면 그 영역은 최하점으로 계산 → 소계가 '전부 미제출'보다 낮아지지 않음.
+   (묶음이 없는 영역은 예전처럼 미제출 = 그 영역의 차하점) */
+function groupMembersFor(s, g){ return data.areas.filter(a => (a.group || '').trim() === g && applies(a, s)); }
+function groupAllMissing(s, members, withPending){ return members.length > 0 && members.every(a => rawOf(s, a, withPending) === MISS); }
+function groupMissingScore(members){
+  const low = members.reduce((n, a) => n + numOr(a.lowest, 0), 0);
+  const gap = Math.max(...members.map(a => numOr(a.gap, 1)));
+  return Math.max(0, low - gap);
+}
+// 학생 한 명 · 영역 한 칸의 점수 (묶음 규칙 반영)
+function cellScore(s, a, withPending){
+  const raw = rawOf(s, a, withPending), g = (a.group || '').trim();
+  if (raw === MISS && g && !groupAllMissing(s, groupMembersFor(s, g), withPending)) return numOr(a.lowest, 0);
+  return scoreFor(a, raw);
+}
 function studentTotal(s, withPending){
   let sum = 0, any = false;
+  const seen = new Set();
   for (const a of data.areas){
     if (!applies(a, s)) continue;
-    const sc = scoreFor(a, rawOf(s, a, withPending));
+    const g = (a.group || '').trim();
+    let sc;
+    if (g){
+      if (seen.has(g)) continue;
+      seen.add(g);
+      sc = groupScore(s, groupMembersFor(s, g), withPending);
+    } else sc = scoreFor(a, rawOf(s, a, withPending));
     if (sc !== null){ sum += sc; any = true; }
   }
   return any ? sum : null;
@@ -694,10 +718,11 @@ function blocksOf(areas){
   return blocks;
 }
 function groupScore(s, members, withPending){
+  const app = members.filter(a => applies(a, s));
+  if (groupAllMissing(s, app, withPending)) return groupMissingScore(app);
   let sum = 0, any = false;
-  members.forEach(a => {
-    if (!applies(a, s)) return;
-    const sc = scoreFor(a, rawOf(s, a, withPending));
+  app.forEach(a => {
+    const sc = cellScore(s, a, withPending);
     if (sc !== null){ sum += sc; any = true; }
   });
   return any ? sum : null;
@@ -1064,7 +1089,7 @@ function renderInput(){
       const memoBtn = `<button type="button" class="memo-btn${memo ? ' on' : ''}" title="${memo ? esc(memo) + '\n\n' : ''}메모 (점수 칸에서 / 키)">메모</button>`;
       const memoLine = `<div class="memo-line" title="${esc(memo)}">${esc(memo.replace(/\s+/g, ' '))}</div>`;
       const v = rawOf(s, a, true);
-      const sc = scoreFor(a, v);
+      const sc = cellScore(s, a, true);
       const miss = v === MISS, abs = v === ABS;
       const absChk = `<label class="abs-chk" title="결시 (칸에 '결시'라고 써도 돼요)"><input type="checkbox" class="abs" ${abs ? 'checked' : ''} ${isOut ? 'disabled' : ''}>결시</label>`;
       if (areaType(a) === 'items'){
@@ -1131,11 +1156,23 @@ function commitCell(td, val){
     $$('.chip', td).forEach((c, bi) => { c.classList.toggle('on', !!bits[bi]); c.disabled = miss || abs; });
     $('.cnt', td).textContent = isItemsRaw(val) ? `${bits.filter(Boolean).length}/${bits.length}개` : '';
   }
-  const sc = scoreFor(a, val);
-  td.querySelector('.sc').textContent = abs ? '결시' : sc === null ? '' : fmt(sc) + '점';
-  const mxv = maxFor(a);
-  td.querySelector('.sc').classList.toggle('over', sc !== null && mxv !== null && sc > mxv);
-  td.querySelector('.sc').title = sc !== null && mxv !== null && sc > mxv ? `만점(${fmt(mxv)}점)보다 높아요` : '';
+  const paintSc = (cell, ca, cabs) => {
+    const sc = cellScore(s, ca, true), el = cell.querySelector('.sc');
+    if (!el) return;
+    el.textContent = cabs ? '결시' : sc === null ? '' : fmt(sc) + '점';
+    const mxv = maxFor(ca);
+    el.classList.toggle('over', sc !== null && mxv !== null && sc > mxv);
+    el.title = sc !== null && mxv !== null && sc > mxv ? `만점(${fmt(mxv)}점)보다 높아요` : '';
+  };
+  paintSc(td, a, abs);
+  // 같은 묶음의 다른 칸: 묶음 전체 미제출 여부에 따라 미제출 점수가 바뀔 수 있음
+  if ((a.group || '').trim()){
+    $$(`td.cell[data-r="${i}"]`, inputEl).forEach(c => {
+      const ca = curAreas[+c.dataset.c];
+      if (!ca || ca === a || (ca.group || '').trim() !== (a.group || '').trim()) return;
+      paintSc(c, ca, rawOf(s, ca, true) === ABS);
+    });
+  }
   const t = studentTotal(s, true);
   $(`td[data-t="${i}"]`).textContent = t === null ? '–' : fmt(t) + '점';
   $(`td[data-t="${i}"]`).classList.toggle('has-abs', hasAbs(s, data.areas));
@@ -1298,7 +1335,7 @@ function openMemo(td, fromInput){
   if (!s || !a) return;
   memoCtx = { k, r, c, fromInput, areaId: a.id };
   $('#mpWho').textContent = `${s.no}번 ${s.name}`;
-  const v = rawOf(s, a, true), sc = scoreFor(a, v);
+  const v = rawOf(s, a, true), sc = cellScore(s, a, true);
   $('#mpArea').textContent = `· ${a.group ? a.group + ' › ' : ''}${a.name}` + (v === ABS ? ' · 결시' : v === MISS ? ' · 미제출' : sc !== null ? ` · ${fmt(sc)}점` : '');
   mpText.value = memoOf(k);
   const rec = recentMemos(a.id, k);
@@ -1472,7 +1509,7 @@ function renderCriteria(){
              <span class="muted full-hint">${a.type === 'direct' ? '입력값 그대로는 만점을 적어 주세요. 학생 화면에 "점수 / 만점"으로 나와요.' : `비워두면 기준표의 가장 높은 점수(${autoMax(a) !== null ? fmt(autoMax(a)) + '점' : '–'})가 만점이에요.`}</span>`}</div>
         <div class="rule"><b>최하점</b> <input class="field lowest" value="${esc(a.lowest)}" inputmode="decimal" placeholder="${a.type === 'direct' ? '없음' : '0'}"> 점
           <span class="muted">${a.type === 'min' || a.type === 'items' ? '어느 기준에도 못 미치면 최하점을 줘요.' : a.type === 'deduct' ? '감점해도 최하점 아래로는 내려가지 않아요.' : '비워두면 최하점 제한 없음.'}</span></div>
-        <div class="rule"><b>미제출</b> 최하점보다 <input class="field gap" value="${esc(a.gap)}" inputmode="decimal"> 점 낮은 차하점 → <b class="miss-out">${fmt(missingScore(a))}점</b></div>
+        <div class="rule"><b>미제출</b> 최하점보다 <input class="field gap" value="${esc(a.gap)}" inputmode="decimal"> 점 낮은 차하점 → <b class="miss-out">${fmt(missingScore(a))}점</b>${(a.group || '').trim() ? ` <span class="muted">· 묶음 영역: 세부영역이 <b>모두</b> 미제출일 때만 소계에 차하점(최하점 합 − 차감), 일부만 미제출이면 그 영역은 최하점</span>` : ''}</div>
       </div>
       <div class="area-foot">
         <div class="tester">확인해 보기: ${a.type === 'deduct' ? '틀린 개수' : a.type === 'items' ? '맞힌 개수' : ''} <input class="field t-raw" inputmode="decimal" placeholder="숫자"><span class="u">${u}</span> → <b class="t-out">–</b></div>
@@ -2139,14 +2176,12 @@ function neisValue(s, m){
   const members = m.startsWith('g:') ? data.areas.filter(a => a.group === m.slice(2)) : data.areas.filter(a => a.id === m.slice(2));
   const app = members.filter(a => applies(a, s));
   if (!app.length) return { v: null, na: true };
-  let sum = 0;
   for (const a of app){
     const rv = raws.get(s.key + '|' + a.id) ?? '';
     if (rv === ABS) return { v: null, absent: true };
-    const sc = scoreFor(a, rv);
-    if (sc === null) return { v: null, missing: true };
-    sum += sc;
+    if (cellScore(s, a, false) === null) return { v: null, missing: true };
   }
+  const sum = m.startsWith('g:') ? groupScore(s, app, false) : cellScore(s, app[0], false);
   return { v: Math.round(sum * 100) / 100 };
 }
 
@@ -2362,7 +2397,7 @@ function renderStage(){
       blocks.forEach(b => {
         b.areas.forEach(a => {
           if (!applies(a, s)){ h += `<td class="n-a">·</td>`; return; }
-          const rv = rawOf(s, a, false), sc = scoreFor(a, rv); h += `<td${rv === ABS ? ' class="abs-td"' : ''}>${rv === ABS ? '결시' : sc === null ? '–' : fmt(sc)}</td>`;
+          const rv = rawOf(s, a, false), sc = cellScore(s, a, false); h += `<td${rv === ABS ? ' class="abs-td"' : ''}>${rv === ABS ? '결시' : sc === null ? '–' : fmt(sc)}</td>`;
         });
         if (b.group){ const gs = groupScore(s, b.areas, false); h += `<td class="sub-col">${gs === null ? '–' : fmt(gs)}</td>`; }
       });
@@ -2377,7 +2412,7 @@ function renderStage(){
     const mt = maxTotalFor(s);
     const tileOf = a => {
       const v = raws.get(s.key + '|' + a.id);
-      const sc = scoreFor(a, v ?? '');
+      const sc = cellScore(s, a, false);
       const mx = maxFor(a);
       const subs = [];
       if (v === undefined || v === '') subs.push('아직 입력 전');
